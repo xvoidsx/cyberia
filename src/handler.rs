@@ -1,5 +1,5 @@
 use crate::app::{App, Popup};
-use crate::matrix::matrix::format_emojis;
+use crate::matrix::matrix::{SendKind, format_emojis};
 use crate::spawn::pasted_file_paths;
 use crate::widgets::EventResult;
 use crate::widgets::confirm::{Confirm, ConfirmBehavior};
@@ -17,7 +17,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use matrix_sdk::authentication::oauth::qrcode::CheckCodeSender;
 use matrix_sdk::ruma::directory::PublicRoomsChunk;
 use matrix_sdk::ruma::events::receipt::ReceiptEventContent;
-use matrix_sdk::ruma::{OwnedRoomOrAliasId, OwnedUserId};
+use matrix_sdk::ruma::{OwnedEventId, OwnedRoomOrAliasId, OwnedUserId};
 use std::sync::Arc;
 use tokio::sync::Notify;
 
@@ -60,6 +60,38 @@ pub enum MatuiEvent {
     Search(String),
     SyncComplete,
     SyncStarted(SyncType),
+    /// A manual refresh (Ctrl+L, :refresh) finished one forced sync
+    /// round-trip. The sync's own event handlers already delivered any
+    /// new timeline events; this just lets the UI drop the
+    /// "refreshing…" state.
+    RefreshComplete,
+    /// A manual refresh failed outright (single attempt, no retry loop).
+    /// Carries the error to show.
+    RefreshFailed(String),
+    /// A message the user just composed is on its way out: show it in
+    /// the timeline as sending, so the user can see it immediately.
+    /// `kind` says how it is being sent, for an exact retry.
+    MessageSending {
+        room: Room,
+        id: OwnedEventId,
+        body: String,
+        kind: SendKind,
+        sender: OwnedUserId,
+    },
+    /// The send behind a pending message succeeded: drop the local
+    /// entry (the real event arrives over the sync).
+    MessageSent {
+        room: Room,
+        id: OwnedEventId,
+    },
+    /// The send behind a pending message failed: keep it in the
+    /// timeline as undelivered, with the error, until it is retried
+    /// or deleted.
+    MessageSendFailed {
+        room: Room,
+        id: OwnedEventId,
+        error: String,
+    },
     /// A manual reconnect (Ctrl+R) succeeded. Like SyncComplete, but it
     /// keeps the room the user is already looking at.
     ReconnectComplete,
@@ -277,6 +309,42 @@ pub fn handle_app_event(event: MatuiEvent, app: &mut App) {
                 }
             }
         }
+        MatuiEvent::RefreshComplete => {
+            // Nothing to do: the sync's own event handlers already
+            // delivered any new timeline events, the room cache was
+            // repopulated, and the header drops "refreshing…" on its
+            // own now that the flag is clear. This event exists so the
+            // refresh has a visible completion to hang a render on.
+        }
+        MatuiEvent::RefreshFailed(msg) => {
+            app.set_popup(Popup::Error(Error::with_heading(
+                "Refresh failed".to_string(),
+                format!(
+                    "{msg}\n\nNothing was lost — the rooms on screen are the last ones we have. Ctrl+L tries again."
+                ),
+            )));
+        }
+        MatuiEvent::MessageSending {
+            room,
+            id,
+            body,
+            kind,
+            sender,
+        } => {
+            for c in app.chat.iter_mut().chain(app.thread.iter_mut()) {
+                c.message_sending(room.clone(), id.clone(), body.clone(), kind.clone(), sender.clone());
+            }
+        }
+        MatuiEvent::MessageSent { room, id } => {
+            for c in app.chat.iter_mut().chain(app.thread.iter_mut()) {
+                c.message_sent(room.clone(), id.clone());
+            }
+        }
+        MatuiEvent::MessageSendFailed { room, id, error } => {
+            for c in app.chat.iter_mut().chain(app.thread.iter_mut()) {
+                c.message_send_failed(room.clone(), id.clone(), error.clone());
+            }
+        }
         MatuiEvent::Timeline(event) => {
             for c in app.chat.iter_mut().chain(app.thread.iter_mut()) {
                 c.timeline_event(event.clone());
@@ -436,6 +504,13 @@ pub fn handle_key_event(
         // Chat uses Ctrl+d and Ctrl+u, never Ctrl+r, so this key is free.
         KeyCode::Char('r') if key_event.modifiers == KeyModifiers::CONTROL => {
             app.matrix.reconnect();
+            return Ok(());
+        }
+        // Ctrl+l refreshes: one forced sync round-trip, lighter than
+        // Ctrl+r's reconnect. Free everywhere: no chat arm, popup, or
+        // text input consumes it.
+        KeyCode::Char('l') if key_event.modifiers == KeyModifiers::CONTROL => {
+            app.matrix.refresh();
             return Ok(());
         }
         _ => {}

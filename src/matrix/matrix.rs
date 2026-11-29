@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, TryRecvError, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use futures::stream::StreamExt;
@@ -99,6 +99,12 @@ pub struct Matrix {
     /// True while a startup sync (init, fresh login, manual reconnect) is
     /// running, so a second one cannot start on top of it.
     startup_sync_in_flight: Arc<AtomicBool>,
+    /// True while a manual refresh (one forced sync round-trip) is
+    /// running, so a second one cannot start on top of it. The chat
+    /// header reads this for the "refreshing…" state.
+    refresh_in_flight: Arc<AtomicBool>,
+    /// Counter for local send transaction ids (`$cyberia-<n>:cyberia`).
+    txn_counter: Arc<AtomicU64>,
     /// True while the forever sync loop is running, so a reconnect cannot
     /// start a second loop on top of it.
     sync_loop_running: Arc<AtomicBool>,
@@ -121,6 +127,20 @@ pub enum Moderation {
     Kick,
 }
 
+/// How a locally composed message is meant to go out, so a failed send
+/// can be retried exactly the way it was first attempted. Carried on the
+/// MessageSending event alongside the message body.
+#[derive(Clone, Debug)]
+pub enum SendKind {
+    /// A plain message in the room.
+    Text,
+    /// A reply to another message in the room.
+    Reply(OwnedEventId),
+    /// A message in a thread: the thread root, and whether it is itself
+    /// a reply inside that thread.
+    Thread(OwnedEventId, ReplyWithinThread),
+}
+
 impl Default for Matrix {
     fn default() -> Self {
         Matrix {
@@ -129,6 +149,8 @@ impl Default for Matrix {
             notify: Arc::new(Notify::default()),
             generation: Arc::new(AtomicU64::new(0)),
             startup_sync_in_flight: Arc::new(AtomicBool::new(false)),
+            refresh_in_flight: Arc::new(AtomicBool::new(false)),
+            txn_counter: Arc::new(AtomicU64::new(0)),
             sync_loop_running: Arc::new(AtomicBool::new(false)),
             sync_health: Arc::new(Mutex::new(SyncHealth::new())),
         }
@@ -180,14 +202,26 @@ impl Matrix {
         self.startup_sync_in_flight.load(Ordering::SeqCst)
     }
 
-    /// The status light's reading: Unknown until anything has succeeded,
-    /// Online while syncs land, Degraded when the loop fails repeatedly
-    /// or the probe says the server is down. The chat header reads this.
-    pub(crate) fn homeserver_status(&self) -> HomeserverStatus {
+    /// True while a manual refresh is running. The chat header reads
+    /// this for the "refreshing…" state.
+    pub(crate) fn refresh_in_flight(&self) -> bool {
+        self.refresh_in_flight.load(Ordering::SeqCst)
+    }
+
+    /// The sync status the chat header shows: whether a sync is in
+    /// flight, how fresh the last good sync is, and whether the loop
+    /// has gone degraded or stale. A sync that is merely in flight
+    /// wins over everything else, so a refresh always shows as
+    /// "syncing…" while it runs.
+    pub(crate) fn sync_status(&self) -> SyncStatus {
+        if self.startup_sync_in_flight() || self.refresh_in_flight() {
+            return SyncStatus::Syncing;
+        }
+
         self.sync_health
             .lock()
-            .map(|health| health.status())
-            .unwrap_or(HomeserverStatus::Unknown)
+            .map(|health| health.sync_status(false, Instant::now()))
+            .unwrap_or(SyncStatus::Unknown)
     }
 
     pub(crate) fn client(&self) -> Client {
@@ -319,6 +353,82 @@ impl Matrix {
                 None => matrix.init_inner().await,
             }
         });
+    }
+
+    /// Force one fresh sync round-trip on demand (Ctrl+L, :refresh): the
+    /// manual answer to "my other client has messages this one doesn't
+    /// show". Unlike reconnect, this is a single attempt, not a recovery
+    /// loop — if the server doesn't answer, it fails fast and says so
+    /// instead of retrying behind a spinner. A no-op while a refresh or
+    /// a startup sync is already running, and a no-op with no client.
+    pub fn refresh(&self) {
+        let matrix = self.clone();
+
+        if matrix.startup_sync_in_flight.load(Ordering::SeqCst)
+            || matrix
+                .refresh_in_flight
+                .swap(true, Ordering::SeqCst)
+        {
+            return;
+        }
+
+        App::spawn(async move {
+            let done = |matrix: &Matrix| {
+                matrix.refresh_in_flight.store(false, Ordering::SeqCst);
+            };
+
+            let Some(client) = matrix.client_opt() else {
+                done(&matrix);
+                return;
+            };
+
+            let (_, session_file) = Matrix::dirs();
+            let token = read_sync_token(&session_file);
+            let sync_settings = build_sync_settings(token);
+
+            match client.sync_once(sync_settings).await {
+                Ok(response) => {
+                    if let Err(err) = persist_sync_token(&session_file, response.next_batch) {
+                        error!("could not persist sync token {}", err);
+                    }
+
+                    // A good sync clears the degraded state, the same way
+                    // the forever loop's success does.
+                    if let Ok(mut health) = matrix.sync_health.lock()
+                        && health.record_success()
+                    {
+                        info!("homeserver recovered after repeated sync failures");
+                    }
+
+                    matrix.room_cache.populate(client.clone()).await;
+                    done(&matrix);
+                    App::send(MatuiEvent::RefreshComplete);
+                }
+                Err(err) => {
+                    // A dead token will never come back: set the session
+                    // aside and route to sign-in, the way the startup
+                    // sync does, instead of stranding the user on stale
+                    // rooms behind a failed refresh.
+                    if matches!(
+                        err.client_api_error_kind(),
+                        Some(matrix_sdk::ruma::api::error::ErrorKind::UnknownToken(_))
+                    ) {
+                        done(&matrix);
+                        recover_dead_session(&session_file);
+                        return;
+                    }
+
+                    done(&matrix);
+                    App::send(MatuiEvent::RefreshFailed(err.to_string()));
+                }
+            }
+        });
+    }
+
+    /// Mint the next local send transaction id. The synthetic event id
+    /// for the pending message is derived from it (`$cyberia-<n>:cyberia`).
+    fn next_txn(&self) -> u64 {
+        self.txn_counter.fetch_add(1, Ordering::SeqCst)
     }
 
     pub fn login(&self, homeserver: &str, username: &str, password: &str) {
@@ -865,15 +975,60 @@ impl Matrix {
         });
     }
 
+    /// The synthetic event id for a locally composed message, derived
+    /// from its transaction id. Never sent to the server as an id; it
+    /// only lets the chat select, track, and discard the pending entry
+    /// like any other message. Unit-tested: the format must parse.
+    fn local_event_id(txn: u64) -> OwnedEventId {
+        OwnedEventId::try_from(format!("$cyberia-{txn}:cyberia"))
+            .expect("synthetic local event id is always valid")
+    }
+
+    /// Re-send a message that failed to go out, with the same local id
+    /// so the pending entry flips back to Sending instead of duplicating.
+    /// `kind` says how it was first attempted; `body` is the original
+    /// markdown the user typed.
+    pub fn resend(&self, room: Room, id: OwnedEventId, body: String, kind: SendKind) {
+        match kind {
+            SendKind::Text => self.send_text_message_with_id(room, body, id),
+            SendKind::Reply(target) => self.send_reply_with_id(room, body, target, id),
+            SendKind::Thread(target, is_reply) => {
+                self.send_thread_message_with_id(room, body, target, is_reply, id)
+            }
+        }
+    }
+
     pub fn send_text_message(&self, room: Room, message: String) {
+        let id = Self::local_event_id(self.next_txn());
+        self.send_text_message_with_id(room, message, id);
+    }
+
+    fn send_text_message_with_id(&self, room: Room, message: String, id: OwnedEventId) {
+        let sender = self.me();
+        App::send(MatuiEvent::MessageSending {
+            room: room.clone(),
+            id: id.clone(),
+            body: message.clone(),
+            kind: SendKind::Text,
+            sender,
+        });
+
         App::spawn(async move {
             App::send(ProgressStarted("Sending message.".to_string(), 500));
 
-            if let Err(err) = room
+            // A failed send no longer pops an error over the chat: the
+            // message stays in the timeline as undelivered, with retry
+            // and delete on it, so the user can see and fix it.
+            match room
                 .send(RoomMessageEventContent::text_markdown(message))
                 .await
             {
-                App::send(Error(err.to_string()));
+                Ok(_) => App::send(MatuiEvent::MessageSent { room, id }),
+                Err(err) => App::send(MatuiEvent::MessageSendFailed {
+                    room,
+                    id,
+                    error: err.to_string(),
+                }),
             }
 
             App::send(ProgressComplete);
@@ -881,18 +1036,49 @@ impl Matrix {
     }
 
     pub fn send_reply(&self, room: Room, message: String, in_reply_to: OwnedEventId) {
+        let id = Self::local_event_id(self.next_txn());
+        self.send_reply_with_id(room, message, in_reply_to, id);
+    }
+
+    fn send_reply_with_id(
+        &self,
+        room: Room,
+        message: String,
+        in_reply_to: OwnedEventId,
+        id: OwnedEventId,
+    ) {
+        let sender = self.me();
+        App::send(MatuiEvent::MessageSending {
+            room: room.clone(),
+            id: id.clone(),
+            body: message.clone(),
+            kind: SendKind::Reply(in_reply_to.clone()),
+            sender,
+        });
+
         App::spawn(async move {
             App::send(ProgressStarted("Sending message.".to_string(), 500));
 
             let in_reply_to = match Matrix::get_room_event(&room, &in_reply_to).await {
                 Some(e) => e,
                 None => {
-                    App::send(Error("Could not find reply event.".to_string()));
+                    App::send(MatuiEvent::MessageSendFailed {
+                        room,
+                        id,
+                        error: "Could not find reply event.".to_string(),
+                    });
+                    App::send(ProgressComplete);
                     return;
                 }
             };
 
             let Some(og_in_reply_to) = in_reply_to.as_original() else {
+                App::send(MatuiEvent::MessageSendFailed {
+                    room,
+                    id,
+                    error: "Could not find reply event.".to_string(),
+                });
+                App::send(ProgressComplete);
                 return;
             };
 
@@ -902,8 +1088,13 @@ impl Matrix {
                 AddMentions::No,
             );
 
-            if let Err(err) = room.send(reply).await {
-                App::send(Error(err.to_string()));
+            match room.send(reply).await {
+                Ok(_) => App::send(MatuiEvent::MessageSent { room, id }),
+                Err(err) => App::send(MatuiEvent::MessageSendFailed {
+                    room,
+                    id,
+                    error: err.to_string(),
+                }),
             }
 
             App::send(ProgressComplete);
@@ -917,18 +1108,50 @@ impl Matrix {
         target: OwnedEventId,
         is_reply: ReplyWithinThread,
     ) {
+        let id = Self::local_event_id(self.next_txn());
+        self.send_thread_message_with_id(room, message, target, is_reply, id);
+    }
+
+    fn send_thread_message_with_id(
+        &self,
+        room: Room,
+        message: String,
+        target: OwnedEventId,
+        is_reply: ReplyWithinThread,
+        id: OwnedEventId,
+    ) {
+        let sender = self.me();
+        App::send(MatuiEvent::MessageSending {
+            room: room.clone(),
+            id: id.clone(),
+            body: message.clone(),
+            kind: SendKind::Thread(target.clone(), is_reply),
+            sender,
+        });
+
         App::spawn(async move {
             App::send(ProgressStarted("Sending message.".to_string(), 500));
 
             let target = match Matrix::get_room_event(&room, &target).await {
                 Some(e) => e,
                 None => {
-                    App::send(Error("Could not find thread event.".to_string()));
+                    App::send(MatuiEvent::MessageSendFailed {
+                        room,
+                        id,
+                        error: "Could not find thread event.".to_string(),
+                    });
+                    App::send(ProgressComplete);
                     return;
                 }
             };
 
             let Some(og_target) = target.as_original() else {
+                App::send(MatuiEvent::MessageSendFailed {
+                    room,
+                    id,
+                    error: "Could not find thread event.".to_string(),
+                });
+                App::send(ProgressComplete);
                 return;
             };
 
@@ -938,8 +1161,13 @@ impl Matrix {
                 AddMentions::No,
             );
 
-            if let Err(err) = room.send(reply).await {
-                App::send(Error(err.to_string()));
+            match room.send(reply).await {
+                Ok(_) => App::send(MatuiEvent::MessageSent { room, id }),
+                Err(err) => App::send(MatuiEvent::MessageSendFailed {
+                    room,
+                    id,
+                    error: err.to_string(),
+                }),
             }
 
             App::send(ProgressComplete);
@@ -1761,6 +1989,33 @@ async fn build_client(
     ))
 }
 
+/// What the chat header shows for sync health: richer than the status
+/// light, because the user needs to know not just "is the server up"
+/// but "how fresh is what I'm looking at".
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SyncStatus {
+    /// A startup sync or a manual refresh is in flight right now.
+    Syncing,
+    /// A sync succeeded recently; carries when, so the header can say
+    /// how long ago that was.
+    Online { last_success: Instant },
+    /// A sync succeeded once, but none has landed for a while: the loop
+    /// may be stalled on a hanging request rather than failing outright.
+    Stale { last_success: Instant },
+    /// The loop failed repeatedly, or the probe says the server is down
+    /// before the loop has had its say.
+    Degraded,
+    /// No sync has succeeded yet and the probe has not spoken either.
+    Unknown,
+}
+
+impl SyncStatus {
+    /// How long without a good sync before Online becomes Stale: long
+    /// enough that a healthy long-poll (which returns at once when
+    /// there is anything new) would have landed several times over.
+    const STALE_AFTER: Duration = Duration::from_secs(90);
+}
+
 /// What the status light shows. Pure state, derived from the sync loop's
 /// health plus the timed probe below: the loop is the heartbeat, the probe
 /// is the second opinion for when the loop itself is stalled and has
@@ -1789,6 +2044,9 @@ struct SyncHealth {
     alerted: bool,
     succeeded_once: bool,
     probe_ok: Option<bool>,
+    /// When the last sync succeeded, for the header's "synced Xs ago"
+    /// and the staleness check.
+    last_success: Option<Instant>,
 }
 
 impl SyncHealth {
@@ -1806,6 +2064,39 @@ impl SyncHealth {
             alerted: false,
             succeeded_once: false,
             probe_ok: None,
+            last_success: None,
+        }
+    }
+
+    /// When the last sync succeeded, if any. Used by the staleness
+    /// test; the header reads it through `sync_status` instead.
+    #[cfg(test)]
+    fn last_success(&self) -> Option<Instant> {
+        self.last_success
+    }
+
+    /// The header's sync status: the light's reading, plus staleness.
+    /// `syncing` is passed in because the in-flight flags live on
+    /// Matrix, not here. `now` is a parameter so the staleness
+    /// boundary is unit-testable without sleeping.
+    fn sync_status(&self, syncing: bool, now: Instant) -> SyncStatus {
+        if syncing {
+            return SyncStatus::Syncing;
+        }
+
+        match self.status() {
+            HomeserverStatus::Degraded => SyncStatus::Degraded,
+            HomeserverStatus::Unknown => SyncStatus::Unknown,
+            HomeserverStatus::Online => match self.last_success {
+                Some(last) if now.duration_since(last) > SyncStatus::STALE_AFTER => {
+                    SyncStatus::Stale { last_success: last }
+                }
+                Some(last) => SyncStatus::Online { last_success: last },
+                // Online implies a success happened, so this is
+                // unreachable in practice; Unknown is the honest
+                // fallback if the state ever disagrees.
+                None => SyncStatus::Unknown,
+            },
         }
     }
 
@@ -1842,6 +2133,7 @@ impl SyncHealth {
         self.failures = 0;
         self.backoff = Self::INITIAL_BACKOFF;
         self.succeeded_once = true;
+        self.last_success = Some(Instant::now());
         std::mem::replace(&mut self.alerted, false)
     }
 
@@ -2339,5 +2631,77 @@ mod sync_health_tests {
         assert_eq!(health.status(), HomeserverStatus::Degraded);
         health.record_success();
         assert_eq!(health.status(), HomeserverStatus::Online);
+    }
+
+    #[test]
+    fn success_records_when_it_happened() {
+        let mut health = SyncHealth::new();
+        assert!(health.last_success().is_none());
+        health.record_success();
+        assert!(health.last_success().is_some());
+    }
+
+    #[test]
+    fn online_goes_stale_without_a_recent_sync() {
+        let mut health = SyncHealth::new();
+        let now = Instant::now();
+        // Nothing has synced yet: Unknown, even with syncing=false.
+        assert_eq!(
+            health.sync_status(false, now),
+            SyncStatus::Unknown
+        );
+        // A sync just landed: Online.
+        health.record_success();
+        let just_now = Instant::now();
+        assert!(matches!(
+            health.sync_status(false, just_now),
+            SyncStatus::Online { .. }
+        ));
+        // No sync for well past the staleness boundary: Stale, not Online.
+        let much_later = just_now + SyncStatus::STALE_AFTER + Duration::from_secs(1);
+        assert!(matches!(
+            health.sync_status(false, much_later),
+            SyncStatus::Stale { .. }
+        ));
+        // A sync in flight wins over staleness.
+        assert_eq!(
+            health.sync_status(true, much_later),
+            SyncStatus::Syncing
+        );
+        // And a fresh success clears it again.
+        health.record_success();
+        assert!(matches!(
+            health.sync_status(false, Instant::now()),
+            SyncStatus::Online { .. }
+        ));
+    }
+
+    #[test]
+    fn degraded_stays_degraded_even_when_stale() {
+        let mut health = SyncHealth::new();
+        health.record_success();
+        health.record_failure("a");
+        health.record_failure("b");
+        health.record_failure("c");
+        let much_later = Instant::now() + Duration::from_secs(3600);
+        assert_eq!(
+            health.sync_status(false, much_later),
+            SyncStatus::Degraded
+        );
+    }
+}
+
+#[cfg(test)]
+mod local_send_tests {
+    use super::*;
+
+    #[test]
+    fn synthetic_local_event_ids_parse() {
+        // The pending-message ids must be real event ids (the chat
+        // selects and deletes by id), so the format is pinned here.
+        for txn in [0, 1, 42, 1_000_000] {
+            let id = Matrix::local_event_id(txn);
+            assert!(id.as_str().starts_with("$cyberia-"));
+        }
     }
 }

@@ -37,9 +37,21 @@ use ratatui::widgets::ListItem;
 
 use super::receipts::Receipt;
 
+/// Whether a message made it to the server. Real messages from the sync
+/// are always Sent; a message we composed locally starts as Sending and
+/// either becomes Sent (and is replaced by the real event) or Failed, in
+/// which case it stays on screen as undelivered until retried or deleted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeliveryState {
+    Sent,
+    Sending,
+    Failed(String),
+}
+
 // A Message is a line in the chat window; what a user would generally
 // consider a "message". It has reactions, edits, and is generally in a state
 // of constant mutation, as opposed to "events", which come in, in order.
+#[derive(Clone)]
 pub struct Message {
     pub id: OwnedEventId,
     pub in_reply_to: Option<OwnedEventId>,
@@ -52,6 +64,8 @@ pub struct Message {
     pub replies: Vec<Message>,
     pub thread: Vec<Message>,
     pub receipts: Vec<Username>,
+    /// Delivery state; Sent for everything that arrived over the sync.
+    pub delivery: DeliveryState,
 
     body_lower: OnceCell<String>,
     search_term: OnceCell<String>,
@@ -321,6 +335,7 @@ impl Message {
                 replies: Vec::new(),
                 thread: Vec::new(),
                 receipts: Vec::new(),
+                delivery: DeliveryState::Sent,
                 body_lower: OnceCell::new(),
                 search_term: OnceCell::new(),
                 display_cache: OnceCell::new(),
@@ -328,6 +343,38 @@ impl Message {
         }
 
         None
+    }
+
+    /// Build a message we composed locally, before the server has it.
+    /// The id is a synthetic `$cyberia-<txn>:cyberia` event id, so the
+    /// message is selectable and deletable like any other, but it is
+    /// never sent to the server as an id (sends use the txn to match
+    /// the outcome back to this entry).
+    pub fn local(
+        id: OwnedEventId,
+        room_id: OwnedRoomId,
+        sender: OwnedUserId,
+        body: MessageType,
+        in_reply_to: Option<OwnedEventId>,
+        sent: MilliSecondsSinceUnixEpoch,
+    ) -> Self {
+        Message {
+            id,
+            in_reply_to,
+            room_id,
+            sent,
+            body,
+            history: vec![],
+            sender: Username::new(sender),
+            reactions: Vec::new(),
+            replies: Vec::new(),
+            thread: Vec::new(),
+            receipts: Vec::new(),
+            delivery: DeliveryState::Sending,
+            body_lower: OnceCell::new(),
+            search_term: OnceCell::new(),
+            display_cache: OnceCell::new(),
+        }
     }
 
     // if not, we should send the event here, to possibly act on existing
@@ -706,8 +753,32 @@ impl Message {
             author.push(Span::styled(" (edited)", role::warning()))
         }
 
+        // a message that hasn't reached the server says so, right next
+        // to the author, so a failed send is never silent
+        match &self.delivery {
+            DeliveryState::Sending => {
+                author.push(Span::styled(" (sending…)", role::dim()))
+            }
+            DeliveryState::Failed(_) => {
+                author.push(Span::styled(" ✗ not delivered", role::error()))
+            }
+            DeliveryState::Sent => {}
+        }
+
         lines.push(author);
         sidecar.push(LineType::MessageStart(self.id.clone()));
+
+        // a failed send names the error and its way out, under the
+        // author line; the message itself stays readable so it can be
+        // copied or retyped
+        if let DeliveryState::Failed(err) = &self.delivery {
+            let err = crate::truncate(err.to_string(), 80);
+            lines.push(vec![Span::styled(
+                format!("not delivered: {err} — t to retry · dd to delete"),
+                role::dim(),
+            )]);
+            sidecar.push(LineType::MessageContent);
+        }
 
         // the actual message
         if matches!(self.body, Text(_)) && self.search_term.get().is_none() {
@@ -908,7 +979,7 @@ impl ReactionEvent {
 #[cfg(test)]
 pub(crate) mod tests {
     use crate::matrix::username::Username;
-    use crate::widgets::message::{MergeResult, Message, Reaction, ReactionEvent};
+    use crate::widgets::message::{DeliveryState, MergeResult, Message, Reaction, ReactionEvent};
     use matrix_sdk::ruma::events::AnyTimelineEvent;
     use matrix_sdk::ruma::events::room::message::{MessageType::Text, TextMessageEventContent};
     use matrix_sdk::ruma::exports::serde_json::{self, json};
@@ -1004,6 +1075,7 @@ pub(crate) mod tests {
             replies: Vec::new(),
             thread: Vec::new(),
             receipts: Vec::new(),
+            delivery: DeliveryState::Sent,
             body_lower: OnceCell::new(),
             search_term: OnceCell::new(),
             display_cache: OnceCell::new(),

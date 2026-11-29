@@ -2,7 +2,7 @@ use crate::app::{App, Popup};
 use crate::clipboard::clipboard_image;
 use crate::event::{Event, EventHandler};
 use crate::handler::Batch;
-use crate::matrix::matrix::{HomeserverStatus, Matrix};
+use crate::matrix::matrix::{Matrix, SendKind, SyncStatus};
 use crate::matrix::roomcache::DecoratedRoom;
 use crate::settings::{is_muted, max_events, toggle_mute};
 use crate::spawn::{get_file_paths, spawn_editor};
@@ -10,7 +10,7 @@ use crate::widgets::EventResult::Consumed;
 use crate::widgets::command::Command;
 use crate::widgets::compose::Compose;
 use crate::widgets::error::Error;
-use crate::widgets::message::{LineType, Message, Reaction, ReactionEvent};
+use crate::widgets::message::{DeliveryState, LineType, Message, Reaction, ReactionEvent};
 use crate::widgets::react::React;
 use crate::widgets::react::ReactResult;
 use crate::widgets::search::Search;
@@ -27,7 +27,7 @@ use matrix_sdk::room::{Room, RoomMember};
 use matrix_sdk::ruma::events::receipt::ReceiptEventContent;
 use matrix_sdk::ruma::events::room::member::{MembershipChange, RoomMemberEvent};
 use matrix_sdk::ruma::events::room::message::MessageType::{Image, Text};
-use matrix_sdk::ruma::events::room::message::ReplyWithinThread;
+use matrix_sdk::ruma::events::room::message::{ReplyWithinThread, TextMessageEventContent};
 use matrix_sdk::ruma::events::room::name::RoomNameEvent;
 use matrix_sdk::ruma::events::room::power_levels::UserPowerLevel;
 use matrix_sdk::ruma::events::room::topic::RoomTopicEvent;
@@ -36,6 +36,7 @@ use matrix_sdk::ruma::{EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedU
 use once_cell::sync::OnceCell;
 use std::cell::Cell;
 use std::cmp::Ordering;
+use std::time::Instant;
 use std::collections::BTreeSet;
 use std::ops::{Deref, Range};
 use std::sync::Mutex;
@@ -53,12 +54,28 @@ use super::confirm::{Confirm, ConfirmBehavior};
 use super::message::MergeResult;
 use super::receipts::Receipts;
 
+/// A message we composed locally that the server hasn't confirmed yet.
+/// It rides in the timeline as a real Message (selectable, deletable)
+/// with a synthetic `$cyberia-<txn>:cyberia` id, until the send succeeds
+/// (and the real event arrives over the sync) or fails (and it stays as
+/// undelivered, with its original body and kind kept for an exact retry).
+#[derive(Clone)]
+struct PendingSend {
+    message: Message,
+    kind: SendKind,
+    body: String,
+}
+
 pub struct Chat {
     matrix: Matrix,
     room: DecoratedRoom,
     events: BTreeSet<OrderedEvent>,
     receipts: Receipts,
     messages: Vec<TimelineItem>,
+    /// Local sends not yet confirmed by the server, in send order.
+    /// The source of truth for pending state; `set_messages` clones
+    /// them into the rendered list.
+    pending: Vec<PendingSend>,
     window: Range<usize>,
     read_to: Option<OwnedEventId>,
     react: Option<React>,
@@ -91,6 +108,7 @@ impl Chat {
             events: BTreeSet::new(),
             receipts: Receipts::new(matrix.me()),
             messages: vec![],
+            pending: vec![],
             window: (0..0),
             read_to: None,
             react: None,
@@ -120,6 +138,7 @@ impl Chat {
             events: self.events.clone(),
             receipts: self.receipts.clone(),
             messages: vec![],
+            pending: self.pending.clone(),
             window: (0..0),
             read_to: None,
             react: None,
@@ -213,6 +232,31 @@ impl Chat {
                 None => return Ok(EventResult::Ignored),
             };
 
+            // A pending message has no server event to redact: deleting
+            // it just drops the local entry (with the same confirmation).
+            if message.delivery != DeliveryState::Sent {
+                let preview = truncate(message.display().to_string(), 16);
+                let warning = format!(
+                    "Are you sure you want to discard this unsent message \"{}\"",
+                    preview
+                );
+
+                let confirm = Confirm::new(
+                    "Discard Message".to_string(),
+                    warning,
+                    "Yes".to_string(),
+                    "No".to_string(),
+                    ConfirmBehavior::DiscardPending(
+                        self.room.room_id().to_owned(),
+                        message.id.clone(),
+                    ),
+                );
+
+                return Ok(Consumed(Box::new(|app| {
+                    app.set_popup(Popup::Confirm(confirm))
+                })));
+            }
+
             let preview = truncate(message.display().to_string(), 16);
             let warning = format!("Are you sure you want to delete \"{}\"", preview);
 
@@ -293,6 +337,11 @@ impl Chat {
                 })))
             }
             KeyCode::Char('c') => {
+                // a pending message has no server event to edit
+                if self.selected_is_pending() {
+                    return Ok(EventResult::Ignored);
+                }
+
                 let message = match self.selected_reply() {
                     Some(m) => m,
                     None => return Ok(EventResult::Ignored),
@@ -371,6 +420,11 @@ impl Chat {
                 Ok(consumed!())
             }
             KeyCode::Char('R') => {
+                // a pending message has no server event to reply to
+                if self.selected_is_pending() {
+                    return Ok(EventResult::Ignored);
+                }
+
                 let message = match self.selected_reply() {
                     Some(m) => m,
                     None => return Ok(consumed!()),
@@ -416,6 +470,11 @@ impl Chat {
                     return Ok(EventResult::Ignored);
                 }
 
+                // a pending message has no server event to thread on
+                if self.selected_is_pending() {
+                    return Ok(EventResult::Ignored);
+                }
+
                 let message = match self.selected_reply() {
                     Some(m) => m,
                     None => return Ok(EventResult::Ignored),
@@ -443,6 +502,11 @@ impl Chat {
                 Ok(consumed!())
             }
             KeyCode::Char('r') => {
+                // a pending message has no server event to react to
+                if self.selected_is_pending() {
+                    return Ok(EventResult::Ignored);
+                }
+
                 self.react = Some(React::new(
                     self.selected_reactions()
                         .into_iter()
@@ -453,6 +517,31 @@ impl Chat {
                         .map(|r| r.body)
                         .collect(),
                 ));
+                Ok(consumed!())
+            }
+            KeyCode::Char('t') => {
+                // retry a failed send: only a failed local message
+                // takes this key; anything else ignores it
+                let message = match self.selected_reply() {
+                    Some(m) => m,
+                    None => return Ok(EventResult::Ignored),
+                };
+
+                let pending = match self
+                    .pending
+                    .iter()
+                    .find(|p| p.message.id == message.id)
+                    .filter(|p| matches!(p.message.delivery, DeliveryState::Failed(_)))
+                {
+                    Some(p) => p,
+                    None => return Ok(EventResult::Ignored),
+                };
+
+                let id = pending.message.id.clone();
+                let body = pending.body.clone();
+                let kind = pending.kind.clone();
+
+                self.matrix.resend(self.room(), id, body, kind);
                 Ok(consumed!())
             }
             KeyCode::Char('u') => {
@@ -530,6 +619,102 @@ impl Chat {
         self.set_messages(false);
         self.pretty_members = OnceCell::new();
         self.set_fully_read();
+    }
+
+    /// A message the user just composed is on its way out: show it in
+    /// the timeline as sending. Idempotent — a retry re-sends the same
+    /// id, which just flips the entry back to Sending instead of
+    /// duplicating it. Only the view it belongs to keeps it: a thread
+    /// message rides in its thread, everything else in the room.
+    pub fn message_sending(
+        &mut self,
+        room: Room,
+        id: OwnedEventId,
+        body: String,
+        kind: SendKind,
+        sender: OwnedUserId,
+    ) {
+        if room.room_id() != self.room.room_id() {
+            return;
+        }
+
+        let thread = match &kind {
+            SendKind::Thread(target, _) => Some(target.clone()),
+            _ => None,
+        };
+
+        if thread.as_ref() != self.thread_root.as_ref() {
+            return;
+        }
+
+        if let Some(p) = self.pending.iter_mut().find(|p| p.message.id == id) {
+            p.message.delivery = DeliveryState::Sending;
+            p.kind = kind;
+            p.body = body;
+            self.set_messages(false);
+            return;
+        }
+
+        let in_reply_to = match &kind {
+            SendKind::Reply(target) => Some(target.clone()),
+            SendKind::Thread(target, _) => Some(target.clone()),
+            SendKind::Text => None,
+        };
+
+        let sent = MilliSecondsSinceUnixEpoch::now();
+
+        let message = Message::local(
+            id,
+            self.room.room_id().to_owned(),
+            sender,
+            Text(TextMessageEventContent::plain(body.clone())),
+            in_reply_to,
+            sent,
+        );
+
+        self.pending.push(PendingSend {
+            message,
+            kind,
+            body,
+        });
+        self.set_messages(false);
+    }
+
+    /// The send behind a pending message succeeded: drop the local
+    /// entry. The real event arrives over the sync and renders in its
+    /// place, so the message never visibly disappears.
+    pub fn message_sent(&mut self, room: Room, id: OwnedEventId) {
+        if room.room_id() != self.room.room_id() {
+            return;
+        }
+
+        if let Some(pos) = self.pending.iter().position(|p| p.message.id == id) {
+            self.pending.remove(pos);
+            self.set_messages(false);
+        }
+    }
+
+    /// The send behind a pending message failed: keep it in the timeline
+    /// as undelivered, with the error, until it is retried or deleted.
+    pub fn message_send_failed(&mut self, room: Room, id: OwnedEventId, error: String) {
+        if room.room_id() != self.room.room_id() {
+            return;
+        }
+
+        if let Some(p) = self.pending.iter_mut().find(|p| p.message.id == id) {
+            p.message.delivery = DeliveryState::Failed(error);
+            self.set_messages(false);
+        }
+    }
+
+    /// Drop a pending (sending or failed) message without sending it.
+    /// Used by the delete confirmation for local messages, which have
+    /// no server event to redact.
+    pub fn discard_pending(&mut self, id: &OwnedEventId) {
+        if let Some(pos) = self.pending.iter().position(|p| &p.message.id == id) {
+            self.pending.remove(pos);
+            self.set_messages(false);
+        }
     }
 
     pub fn typing_event(&mut self, room: Room, ids: Vec<OwnedUserId>) {
@@ -648,13 +833,36 @@ impl Chat {
     }
 
     fn set_messages(&mut self, force_bookmark: bool) {
-        self.messages = make_message_list(
+        let mut items = make_message_list(
             &self.events,
             &self.members,
             &self.receipts,
             &self.search_term,
             self.thread_root.as_deref(),
         );
+
+        // Local sends ride at the top, newest first: they are the
+        // user's own just-typed messages, and a failed one must stay
+        // visible until it is retried or deleted. Only the view they
+        // belong to shows them — a thread message rides in its thread.
+        let mut pending: Vec<&Message> = self
+            .pending
+            .iter()
+            .filter(|p| {
+                let thread = match &p.kind {
+                    SendKind::Thread(target, _) => Some(target.clone()),
+                    _ => None,
+                };
+                thread.as_ref() == self.thread_root.as_ref()
+            })
+            .map(|p| &p.message)
+            .collect();
+        pending.sort_by_key(|m| std::cmp::Reverse(m.sent));
+        for m in pending {
+            items.insert(0, TimelineItem::Message(m.clone()));
+        }
+
+        self.messages = items;
 
         self.adjust_range(force_bookmark);
     }
@@ -751,7 +959,13 @@ impl Chat {
             return;
         }
 
-        let read_to = self.iter_messages().next().map(|m| m.id.clone());
+        // Only real (server-confirmed) messages move the read marker:
+        // a pending message's synthetic id is not an event the server
+        // knows, so a receipt for it would fail.
+        let read_to = self
+            .iter_messages()
+            .find(|m| m.delivery == DeliveryState::Sent)
+            .map(|m| m.id.clone());
 
         if read_to == self.read_to {
             return;
@@ -986,6 +1200,15 @@ impl Chat {
             .find_map(|m| m.find_by_id(&bookmark.message_id))
     }
 
+    /// True when the selected message is a local send the server hasn't
+    /// confirmed: server actions keyed on its id (react, reply, thread,
+    /// edit) would fail, so those keys ignore it. Retry (`t`) and
+    /// delete (`dd`) are the only actions a pending message takes.
+    fn selected_is_pending(&self) -> bool {
+        self.selected_reply()
+            .is_some_and(|m| m.delivery != DeliveryState::Sent)
+    }
+
     // is the given selection in the middle of two messages?
     fn invalid_selection(&self, selected: usize) -> bool {
         matches!(
@@ -1139,15 +1362,28 @@ impl Widget for ChatWidget<'_> {
             header_text.push_str(" (muted)")
         }
 
-        // The homeserver status light rides in the header, always on:
-        // a green dot while syncs land, a red warning while the server
-        // is unreachable, a dim dot while nothing has synced yet. The
-        // room name is truncated to leave room for it; the light clears
-        // itself on the next good sync.
-        let (status_text, status_style) = match self.chat.matrix.homeserver_status() {
-            HomeserverStatus::Online => ("  ● matrix online", role::success()),
-            HomeserverStatus::Degraded => ("  ⚠ homeserver unreachable", role::warning()),
-            HomeserverStatus::Unknown => ("  ● connecting…", role::dim()),
+        // The sync status rides in the header, always on: a green dot
+        // with "synced Xs ago" while syncs land, a spinner while a
+        // refresh or startup sync is in flight, a red warning while the
+        // server is unreachable, a stale warning when no sync has
+        // landed for a while, a dim dot while nothing has synced yet.
+        // The room name is truncated to leave room for it; the status
+        // clears itself on the next good sync.
+        let (status_text, status_style) = match self.chat.matrix.sync_status() {
+            SyncStatus::Syncing => ("  ↻ syncing…".to_string(), role::loading()),
+            SyncStatus::Online { last_success } => (
+                format!("  ● matrix online · {}", ago(last_success)),
+                role::success(),
+            ),
+            SyncStatus::Stale { last_success } => (
+                format!("  ⚠ sync stale · {}", ago(last_success)),
+                role::warning(),
+            ),
+            SyncStatus::Degraded => (
+                "  ⚠ homeserver unreachable".to_string(),
+                role::warning(),
+            ),
+            SyncStatus::Unknown => ("  ● connecting…".to_string(), role::dim()),
         };
         let budget = (splits[0].width as usize)
             .saturating_sub(8)
@@ -1251,6 +1487,19 @@ impl Widget for ChatWidget<'_> {
         if let Some(react) = self.chat.react.as_ref() {
             react.widget().render(area, buf)
         }
+    }
+}
+
+/// How long ago an Instant was, for the header's sync status:
+/// "12s", "3m", "2h". Never more precise than it needs to be.
+fn ago(when: Instant) -> String {
+    let secs = when.elapsed().as_secs();
+    if secs < 60 {
+        format!("{secs}s ago")
+    } else if secs < 3600 {
+        format!("{}m ago", secs / 60)
+    } else {
+        format!("{}h ago", secs / 3600)
     }
 }
 

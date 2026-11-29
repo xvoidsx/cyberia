@@ -62,6 +62,10 @@ impl Command {
 
                 match (cmd, arg) {
                     ("", _) => close!(),
+                    ("refresh", _) => Consumed(Box::new(|app| {
+                        app.matrix.refresh();
+                        app.close_popup();
+                    })),
                     ("q", _) => Consumed(Box::new(|app| app.running = false)),
                     ("logout", _) => Consumed(Box::new(|app| {
                         app.matrix.logout();

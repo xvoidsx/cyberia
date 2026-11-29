@@ -1,7 +1,7 @@
 use crossterm::event::{KeyCode, KeyEvent};
 
 use matrix_sdk::room::Room;
-use matrix_sdk::ruma::{OwnedEventId, OwnedRoomOrAliasId};
+use matrix_sdk::ruma::{OwnedEventId, OwnedRoomId, OwnedRoomOrAliasId};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Style};
@@ -17,6 +17,9 @@ use super::{EventResult, get_margin};
 pub enum ConfirmBehavior {
     Verification,
     DeleteMessage(Room, OwnedEventId),
+    /// Drop a local (unsent) message: no server event to redact, so the
+    /// chat just discards its pending entry.
+    DiscardPending(OwnedRoomId, OwnedEventId),
     JoinRoom(Room),
     JoinPublicRoom(OwnedRoomOrAliasId),
 }
@@ -106,6 +109,17 @@ impl Confirm {
                 }))
             }
             ConfirmBehavior::DeleteMessage(_, _) => close!(),
+            ConfirmBehavior::DiscardPending(room_id, id) if focused => {
+                EventResult::Consumed(Box::new(move |app| {
+                    for chat in app.chat.iter_mut().chain(app.thread.iter_mut()) {
+                        if chat.room().room_id() == &room_id {
+                            chat.discard_pending(&id);
+                        }
+                    }
+                    app.close_popup();
+                }))
+            }
+            ConfirmBehavior::DiscardPending(_, _) => close!(),
             ConfirmBehavior::JoinRoom(room) if focused => EventResult::Consumed(Box::new(|app| {
                 app.invites.pop_front();
                 app.matrix.join_room(room);
