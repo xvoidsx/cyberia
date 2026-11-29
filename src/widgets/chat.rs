@@ -1,8 +1,10 @@
 use crate::app::{App, Popup};
 use crate::clipboard::clipboard_image;
 use crate::event::{Event, EventHandler};
+use crate::fx::{DECRYPT_TICKS, FLARE_TICKS, breathe_color, fx_tick, waveform};
 use crate::handler::Batch;
 use crate::matrix::matrix::{Matrix, SendKind, SyncStatus};
+use crate::matrix::notify::mentions_user;
 use crate::matrix::roomcache::DecoratedRoom;
 use crate::settings::{is_muted, max_events, toggle_mute};
 use crate::spawn::{get_file_paths, spawn_editor};
@@ -17,7 +19,7 @@ use crate::widgets::search::Search;
 use crate::widgets::upload::Upload;
 use crate::widgets::{EventResult, get_margin};
 use crate::kitty;
-use crate::theme::role;
+use crate::theme::{palette, role};
 use crate::{KeyCombo, consumed, limit_list, pretty_list, truncate};
 use anyhow::bail;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -43,7 +45,7 @@ use std::sync::Mutex;
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
     Block, BorderType, Borders, List, ListDirection, ListItem, ListState, Paragraph,
@@ -64,6 +66,24 @@ struct PendingSend {
     message: Message,
     kind: SendKind,
     body: String,
+}
+
+/// Per-chat effect state: which messages are still resolving out of
+/// scramble (the decrypt effect), and how long the room name flares
+/// after a mention of us. A `Mutex` because rendering is `&self` but
+/// resolving entries prune as they finish.
+struct ChatFx {
+    resolving: Vec<(OwnedEventId, usize)>,
+    mention_flare_until: Option<usize>,
+}
+
+impl Default for ChatFx {
+    fn default() -> Self {
+        Self {
+            resolving: Vec::new(),
+            mention_flare_until: None,
+        }
+    }
 }
 
 pub struct Chat {
@@ -94,6 +114,10 @@ pub struct Chat {
     members: Vec<RoomMember>,
     pretty_members: OnceCell<String>,
     in_flight: Vec<OwnedUserId>,
+
+    /// Wired effects state for this room (decrypt-resolve, mention
+    /// flare). Display-only; the messages themselves are untouched.
+    fx: Mutex<ChatFx>,
 }
 
 impl Chat {
@@ -126,6 +150,7 @@ impl Chat {
             members: vec![],
             pretty_members: OnceCell::new(),
             in_flight: vec![],
+            fx: Mutex::new(ChatFx::default()),
         })
     }
 
@@ -156,6 +181,7 @@ impl Chat {
             members: self.members.clone(),
             pretty_members: OnceCell::new(),
             in_flight: vec![],
+            fx: Mutex::new(ChatFx::default()),
         };
 
         let mut state = chat.list_state.take();
@@ -615,6 +641,26 @@ impl Chat {
         }
 
         self.check_event_sender(&event);
+
+        // A live message landing in this room resolves out of scramble
+        // (the decrypt effect), and a mention of us flares the room
+        // name for a second. Backfill arrives via batch_event, so it
+        // never triggers this — only messages that land live do.
+        if matches!(event, AnyTimelineEvent::MessageLike(_))
+            && crate::settings::effects_enabled()
+        {
+            let tick = fx_tick();
+            let me = self.matrix.me();
+            let mut fx = self.fx.lock().unwrap();
+            fx.resolving.push((event.event_id().to_owned(), tick));
+            if fx.resolving.len() > 8 {
+                fx.resolving.remove(0);
+            }
+            if mentions_user(&event, &me) && event.sender().to_owned() != me {
+                fx.mention_flare_until = Some(tick + FLARE_TICKS);
+            }
+        }
+
         self.events.insert(OrderedEvent::new(event));
         self.set_messages(false);
         self.pretty_members = OnceCell::new();
@@ -1011,6 +1057,25 @@ impl Chat {
         Ok(ret)
     }
 
+    /// Active decrypt-resolves for this frame: (event id, reveal
+    /// 0.0..1.0). Entries that have fully revealed are pruned here, so
+    /// a resolved message renders its true text from then on.
+    fn reveal_map(&self, tick: usize) -> Vec<(OwnedEventId, f32)> {
+        let mut fx = self.fx.lock().unwrap();
+        fx.resolving.retain(|(_, start)| {
+            (tick.saturating_sub(*start)) as f32 / (DECRYPT_TICKS as f32) < 1.0
+        });
+        fx.resolving
+            .iter()
+            .map(|(id, start)| {
+                (
+                    id.clone(),
+                    (tick.saturating_sub(*start)) as f32 / (DECRYPT_TICKS as f32),
+                )
+            })
+            .collect()
+    }
+
     pub fn room(&self) -> Room {
         self.room.inner()
     }
@@ -1369,28 +1434,71 @@ impl Widget for ChatWidget<'_> {
         // landed for a while, a dim dot while nothing has synced yet.
         // The room name is truncated to leave room for it; the status
         // clears itself on the next good sync.
-        let (status_text, status_style) = match self.chat.matrix.sync_status() {
-            SyncStatus::Syncing => ("  ↻ syncing…".to_string(), role::loading()),
+        let (dot, rest, status_style, dot_base) = match self.chat.matrix.sync_status() {
+            SyncStatus::Syncing => (
+                "↻",
+                " syncing…".to_string(),
+                role::loading(),
+                palette::NEON_GREEN,
+            ),
             SyncStatus::Online { last_success } => (
-                format!("  ● matrix online · {}", ago(last_success)),
+                "●",
+                format!(" matrix online · {}", ago(last_success)),
                 role::success(),
+                palette::NEON_GREEN,
             ),
             SyncStatus::Stale { last_success } => (
-                format!("  ⚠ sync stale · {}", ago(last_success)),
+                "⚠",
+                format!(" sync stale · {}", ago(last_success)),
                 role::warning(),
+                palette::NEON_RED,
             ),
             SyncStatus::Degraded => (
-                "  ⚠ homeserver unreachable".to_string(),
+                "⚠",
+                " homeserver unreachable".to_string(),
                 role::warning(),
+                palette::NEON_RED,
             ),
-            SyncStatus::Unknown => ("  ● connecting…".to_string(), role::dim()),
+            SyncStatus::Unknown => (
+                "●",
+                " connecting…".to_string(),
+                role::dim(),
+                palette::FG_DIM,
+            ),
         };
+        let status_text = format!("  {dot}{rest}");
         let budget = (splits[0].width as usize)
             .saturating_sub(8)
             .saturating_sub(status_text.chars().count());
+
+        // The sync dot breathes: its colour pulses on a 2s cycle while
+        // effects are on. The room name flares bright pink for a
+        // second after a mention of us. Both are style-only, so the
+        // text itself is never touched.
+        let tick = fx_tick();
+        let dot_style = if crate::settings::effects_enabled() {
+            Style::default().fg(breathe_color(dot_base, tick))
+        } else {
+            status_style
+        };
+        let flaring = self
+            .chat
+            .fx
+            .lock()
+            .unwrap()
+            .mention_flare_until
+            .is_some_and(|u| tick < u);
+        let room_style = if flaring {
+            Style::default()
+                .fg(Color::Rgb(255, 190, 245))
+                .add_modifier(Modifier::BOLD)
+        } else {
+            role::accent_bold()
+        };
         let title = Line::from(vec![
-            Span::styled(truncate(header_text, budget), role::accent_bold()),
-            Span::styled(status_text, status_style),
+            Span::styled(truncate(header_text, budget), room_style),
+            Span::styled(format!("  {dot}"), dot_style),
+            Span::styled(rest, status_style),
         ]);
 
         // render the header
@@ -1412,7 +1520,15 @@ impl Widget for ChatWidget<'_> {
             .split(splits[0])[0];
 
         let (p_content, p_style) = if let Some(typing) = &self.chat.typing {
-            (typing.to_string(), role::typing())
+            // the typing indicator is a waveform, not dots: five bars
+            // rising and falling while someone types
+            let wave = if crate::settings::effects_enabled() {
+                let base = typing.strip_suffix('.').unwrap_or(typing.as_str());
+                format!("{base} {}", waveform(fx_tick()))
+            } else {
+                typing.to_string()
+            };
+            (wave, role::typing())
         } else if self.chat.fetching.get() {
             let term = if self.chat.search_term.is_empty() {
                 "Loading"
@@ -1439,6 +1555,9 @@ impl Widget for ChatWidget<'_> {
         let mut buffer: Vec<LineType> = vec![];
         let window = &self.chat.messages[self.chat.window.clone()];
 
+        // decrypt-resolves active this frame, by event id
+        let reveals = self.chat.reveal_map(fx_tick());
+
         for m in window.iter() {
             // kick off background load + transmit for visible images
             if let Some(msg) = m.message()
@@ -1446,7 +1565,14 @@ impl Widget for ChatWidget<'_> {
             {
                 kitty::ensure(&content.source, self.chat.matrix.clone());
             }
-            items.append(&mut m.to_list_items((area.width - 2) as usize, &mut buffer));
+            let reveal = m
+                .message()
+                .and_then(|msg| reveals.iter().find(|(id, _)| *id == msg.id).map(|(_, r)| *r));
+            items.append(&mut m.to_list_items(
+                (area.width - 2) as usize,
+                &mut buffer,
+                reveal,
+            ));
             line_types.append(&mut buffer);
         }
 
@@ -1529,9 +1655,14 @@ impl TimelineItem {
         }
     }
 
-    pub fn to_list_items(&self, width: usize, sidecar: &mut Vec<LineType>) -> Vec<ListItem<'_>> {
+    pub fn to_list_items(
+        &self,
+        width: usize,
+        sidecar: &mut Vec<LineType>,
+        reveal: Option<f32>,
+    ) -> Vec<ListItem<'_>> {
         match self {
-            TimelineItem::Message(m) => m.to_list_items(width, sidecar),
+            TimelineItem::Message(m) => m.to_list_items(width, sidecar, reveal),
             TimelineItem::Events(e) => e.to_list_items(sidecar),
         }
     }

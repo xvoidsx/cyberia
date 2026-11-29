@@ -219,6 +219,7 @@ impl Splash {
         self.draw_rain(buf, area);
         self.draw_title(buf, area);
         self.draw_tagline(buf, area);
+        self.draw_boot(buf, area);
         self.draw_unread_summary(buf, area);
         self.draw_footer(buf, area);
     }
@@ -251,16 +252,18 @@ impl Splash {
         }
     }
 
-    /// Rows that carry text (title, tagline, unread summary, footer).
-    /// Rain never lands in these rows, so it can fall all around the
-    /// text without ever interacting with a letter. The summary row is
-    /// included even outside ambient mode, where nothing is drawn there
-    /// — one less special case, and the band stays clean either way.
-    fn text_rows(height: u16) -> [u16; 4] {
+    /// Rows that carry text (title, tagline, boot line, unread summary,
+    /// footer). Rain never lands in these rows, so it can fall all
+    /// around the text without ever interacting with a letter. The
+    /// summary row is included even outside ambient mode, where nothing
+    /// is drawn there — one less special case, and the band stays clean
+    /// either way.
+    fn text_rows(height: u16) -> [u16; 5] {
         let mid = height / 2;
         [
             mid.saturating_sub(1),
             mid + 1,
+            mid + 2,
             mid + 3,
             height.saturating_sub(2),
         ]
@@ -313,6 +316,30 @@ impl Splash {
             .saturating_sub(TAGLINE.len() as u16)
             / 2;
         buf.set_string(x0, y, TAGLINE, Style::default().fg(color));
+    }
+
+    /// The boot sequence: "connecting to the wired…" while the title
+    /// reveals, then the steady state — link established, present day,
+    /// present time. Sits between the tagline and the unread summary.
+    fn draw_boot(&self, buf: &mut Buffer, area: Rect) {
+        let y = area.height / 2 + 2;
+        if y >= area.height.saturating_sub(2) {
+            return;
+        }
+        let (text, color) = if self.frame < 4 {
+            let dots = ".".repeat(self.frame + 1);
+            (
+                format!("connecting to the wired{dots}"),
+                Color::Rgb(0, 120, 120),
+            )
+        } else {
+            (
+                "link established — present day, present time".to_string(),
+                palette::CYAN,
+            )
+        };
+        let x0 = area.width.saturating_sub(text.len() as u16) / 2;
+        buf.set_string(x0, y, &text, Style::default().fg(color));
     }
 
     /// Persistent unread-activity summary for ambient mode.
@@ -496,8 +523,9 @@ mod tests {
         }
         let buf = term.backend().buffer().clone();
         let is_kana = |c: char| ('\u{30A0}'..='\u{30FF}').contains(&c);
-        // tagline (13), summary (15), footer (22): no katakana at all
-        for y in [13u16, 15, 22] {
+        // tagline (13), boot line (14), summary (15), footer (22):
+        // no katakana at all
+        for y in [13u16, 14, 15, 22] {
             for x in 0..80 {
                 let sym = buf[(x, y)].symbol();
                 assert!(

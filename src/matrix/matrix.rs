@@ -1788,6 +1788,14 @@ fn persist_session(
         sync_token: None,
     })?;
 
+    // :logout wipes the data dir in-process and main.rs only creates
+    // it once at startup, so a sign-in in the same run would otherwise
+    // fail here with "No such file or directory". Make the parent
+    // first; the write then always has somewhere to land.
+    if let Some(parent) = session_file.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
     fs::write(session_file, serialized_session)?;
 
     Ok(())
@@ -1852,6 +1860,11 @@ async fn login(
         .next()
         .unwrap_or_default();
 
+    // the data dir may not exist: :logout deletes it in-process and
+    // main.rs only creates it once at startup. Without this, the
+    // sign-in below fails with "No such file or directory".
+    fs::create_dir_all(data_dir)?;
+
     let (client, client_session) = build_client(data_dir, &server).await?;
 
     client
@@ -1898,6 +1911,11 @@ async fn login_oauth_flow(
     homeserver: &str,
 ) -> anyhow::Result<Option<Client>> {
     let server = ServerName::parse(homeserver)?;
+
+    // same as password login: the data dir may have been wiped
+    // in-process by :logout, so make it before the client is built.
+    fs::create_dir_all(data_dir)?;
+
     let (client, client_session) = build_client(data_dir, &server).await?;
 
     let (redirect_url, redirect) = LocalServerBuilder::new()

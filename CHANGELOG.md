@@ -1,5 +1,27 @@
 # Changelog
 
+## [1.3.0] - 2026-11-29
+
+- The wired, all over: eleven effects in the nightshadeNeon register —
+  room-enter glitch (messages resolve out of scrambled katakana),
+  channel-change static (one frame of TV static on room switch), a
+  katakana rain sweep on room switch, decrypt-resolve (an encrypted
+  message lands as scrambling glyphs settling into plaintext), a send
+  transmit pulse, mention flare (the room name flares pink for a
+  second when someone @s you), shimmering borders on the command
+  palette and help popup, a breathing sync light, a typing waveform
+  instead of dots, idle rain after 60s with no input, and a short
+  "connecting to the wired" boot sequence on launch.
+- Every effect is garnish, never a gate: they touch only the rendered
+  frame, never the message buffer, and are grapheme-aware — a wide
+  char is never split, and the exact original text always comes back
+  when the effect ends. `:effects` or `effects = false` in config.toml
+  turns them all off (default on).
+- Fix signing in after `:logout`: the data dir is now created in the
+  login path, so sign-in no longer fails with "No such file or
+  directory", and a failed sign-in returns to the sign-in form instead
+  of a blank screen.
+
 ## [1.2.0] - 2026-11-29
 
 - Manual refresh: Ctrl+L or `:refresh` forces one fresh sync round-trip, so

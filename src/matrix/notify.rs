@@ -280,7 +280,7 @@ impl Notify {
 }
 
 // does the event intentionally mention the given user (or the whole room)?
-fn mentions_user(event: &AnyTimelineEvent, me: &UserId) -> bool {
+pub(crate) fn mentions_user(event: &AnyTimelineEvent, me: &UserId) -> bool {
     if let AnyTimelineEvent::MessageLike(AnyMessageLikeEvent::RoomMessage(
         MessageLikeEvent::Original(c),
     )) = event

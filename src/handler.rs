@@ -425,6 +425,10 @@ pub fn handle_key_event(
     app: &mut App,
     handler: &EventHandler,
 ) -> anyhow::Result<()> {
+    // any key counts as input: it re-arms the idle-rain timer, so the
+    // screensaver only ever drifts in after a real minute of quiet
+    app.fx.note_input();
+
     // ctrl-c always quits
     if key_event.modifiers == KeyModifiers::CONTROL && key_event.code == KeyCode::Char('c') {
         app.running = false;
@@ -521,6 +525,9 @@ pub fn handle_key_event(
 }
 
 pub fn handle_paste_event(value: String, app: &mut App) {
+    // a paste is input too, for the idle-rain timer
+    app.fx.note_input();
+
     if let Some(popup) = app.popup.as_mut() {
         if let EventResult::Consumed(f) = popup.paste_event(&value) {
             f(app);

@@ -11,6 +11,7 @@ use std::sync::mpsc::Sender;
 use tokio::runtime::Handle;
 
 use crate::event::{Event, EventHandler};
+use crate::fx::{FxState, fx_advance, fx_tick};
 use crate::handler::MatuiEvent;
 use crate::matrix::matrix::Matrix;
 use crate::widgets::EventResult;
@@ -32,6 +33,8 @@ use crate::widgets::signin::Signin;
 use crate::widgets::splash::Splash;
 use crate::widgets::upload::Upload;
 use ratatui::Frame;
+use ratatui::buffer::Buffer;
+use std::time::Duration;
 
 static SENDER: OnceCell<Sender<Event>> = OnceCell::new();
 static HANDLE: OnceCell<Handle> = OnceCell::new();
@@ -71,6 +74,10 @@ pub struct App {
     /// Lets close_popup restore a truthful state instead of a blank
     /// screen when the last popup closes mid-sync.
     pub last_progress: Option<String>,
+
+    /// Wired effects state: room-enter glitch/static/rain, and the
+    /// idle timer for the auto rain screensaver.
+    pub fx: FxState,
 }
 
 impl App {
@@ -94,6 +101,7 @@ impl App {
             invites_seen: HashSet::new(),
             splash: Some(Splash::new()),
             last_progress: None,
+            fx: FxState::default(),
         }
     }
 
@@ -143,6 +151,12 @@ impl App {
 
         self.chat = chat;
         self.matrix.room_visit_event(room);
+
+        // entering a room glitches in: static, then scramble, rain
+        // washing over both. Display-only — the next frames repaint
+        // the truth — and a no-op when effects are off.
+        self.fx
+            .room_enter(fx_tick(), crate::settings::effects_enabled());
     }
 
     pub fn set_popup(&mut self, popup: Popup) {
@@ -167,11 +181,27 @@ impl App {
                 .unwrap_or_else(|| "Reconnecting…".to_string());
             self.popup = Some(Popup::Progress(Progress::new(&msg, 0)));
         }
+        // A popup dismissed with no session behind it (a failed
+        // sign-in, a dead token) must land back on the sign-in form,
+        // never a blank screen: there is no chat to show, so the
+        // homeserver form is the only truthful thing on screen.
+        if self.chat.is_none()
+            && self.thread.is_none()
+            && self.popup.is_none()
+            && self.matrix.client_opt().is_none()
+        {
+            self.popup = Some(Popup::Homeserver(Homeserver::default()));
+        }
     }
 
     /// Handles the tick event of the terminal. Returns true if this tick
     /// should trigger a render.
     pub fn tick(&mut self) -> bool {
+        // the effect clock advances on every tick, so all animations
+        // stay in step with each other
+        fx_advance();
+        let tick = fx_tick();
+
         // if this is the very first tick, initialize and move on
         if self.timestamp == 0 {
             self.timestamp += 1;
@@ -180,6 +210,32 @@ impl App {
         }
 
         let mut render = false;
+
+        // advance the wired effects; render while anything animates OR
+        // just ended, so the final clean frame always paints and no
+        // glitch glyph lingers a frame too long
+        let fx_was_active = self.fx.active(tick);
+        let fx_active = self.fx.tick(tick);
+        if fx_was_active || fx_active {
+            render = true;
+        }
+
+        // idle rain: after a minute with no input, the katakana rain
+        // screensaver drifts in over the dimmed UI (the ambient splash,
+        // auto-armed). Any key dismisses it and re-arms the timer.
+        if self.splash.is_none()
+            && self.popup.is_none()
+            && self.chat.is_some()
+            && crate::settings::effects_enabled()
+            && self.fx.idle_for() >= Duration::from_secs(crate::fx::IDLE_SECS)
+        {
+            let rooms = self.matrix.fetch_rooms();
+            let unread_rooms = rooms.iter().filter(|r| r.unread_count() > 0).count();
+            let unread_total: u64 = rooms.iter().map(|r| r.unread_count()).sum();
+            self.splash = Some(Splash::ambient(unread_total, unread_rooms));
+            self.fx.note_input();
+            render = true;
+        }
 
         // advance the startup splash; it's a pure render overlay, so the
         // Matrix init on the first tick still runs underneath it
@@ -241,6 +297,14 @@ impl App {
             }
         }
 
+        // Clear the whole frame first: the buffer persists across
+        // frames, and a one-shot buffer effect (glitch, static, rain)
+        // can write glyphs into cells no widget repaints — the margins
+        // outside the chat's own clear. Clearing here means an effect
+        // can never leave a stale glyph behind.
+        let area = frame.area();
+        frame.buffer_mut().merge(&Buffer::empty(area));
+
         if let Some(t) = &self.thread {
             frame.render_widget(t.widget(), frame.area());
         } else if let Some(c) = &self.chat {
@@ -249,6 +313,13 @@ impl App {
 
         if let Some(w) = &self.popup {
             w.render(frame);
+        }
+
+        // Post-render buffer effects, over the freshly painted frame.
+        // Display-only: the widgets repaint the truth next frame.
+        if crate::settings::effects_enabled() {
+            let tick = fx_tick();
+            self.fx.apply(frame.buffer_mut(), area, tick);
         }
     }
 }

@@ -66,6 +66,19 @@ impl Command {
                         app.matrix.refresh();
                         app.close_popup();
                     })),
+                    ("effects", _) => Consumed(Box::new(|app| {
+                        let on = crate::settings::toggle_effects();
+                        app.set_popup(Popup::Error(Error::with_heading(
+                            "Effects".to_string(),
+                            if on {
+                                "Wired effects are ON — glitch, rain, shimmer, all of it. :effects turns them off."
+                                    .to_string()
+                            } else {
+                                "Wired effects are OFF. :effects turns them back on."
+                                    .to_string()
+                            },
+                        )))
+                    })),
                     ("q", _) => Consumed(Box::new(|app| app.running = false)),
                     ("logout", _) => Consumed(Box::new(|app| {
                         app.matrix.logout();
@@ -298,6 +311,7 @@ impl Widget for CommandWidget<'_> {
             .title_alignment(Alignment::Center)
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
+            .border_style(crate::fx::shimmer_border_style())
             .style(Style::default().bg(Color::Reset));
 
         block.render(area, buf);

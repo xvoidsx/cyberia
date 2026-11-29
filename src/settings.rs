@@ -9,7 +9,30 @@ use std::sync::{LazyLock, Mutex, RwLock, RwLockReadGuard};
 use std::time::Duration;
 use std::{fs, thread};
 
-const DEFAULT_CONFIG: &str = "reactions = [ \"❤️\", \"👍\", \"👎\", \"😂\", \"‼️\", \"❓️\"]\n";
+const DEFAULT_CONFIG: &str = "reactions = [ \"❤️\", \"👍\", \"👎\", \"😂\", \"‼️\", \"❓️\"]\neffects = true\n";
+
+/// Runtime override for the effects toggle (`:effects`), checked before
+/// the config file so one command flips the whole show without editing
+/// anything on disk. None means "follow the config".
+static EFFECTS_OVERRIDE: LazyLock<Mutex<Option<bool>>> = LazyLock::new(|| Mutex::new(None));
+
+/// The wired effects (glitch, rain, shimmer, breathe, all of it) are on
+/// unless the config says `effects = false` or `:effects` turned them
+/// off at runtime. Default on: this is cyberia's look.
+pub fn effects_enabled() -> bool {
+    if let Some(v) = *EFFECTS_OVERRIDE.lock().unwrap() {
+        return v;
+    }
+    get_settings().get("effects").unwrap_or(true)
+}
+
+/// Flip the runtime effects switch; returns the new state.
+pub fn toggle_effects() -> bool {
+    // read first, then lock: effects_enabled() takes the same lock.
+    let next = !effects_enabled();
+    *EFFECTS_OVERRIDE.lock().unwrap() = Some(next);
+    next
+}
 
 static SETTINGS: LazyLock<RwLock<Config>> = LazyLock::new(|| RwLock::new(build_settings()));
 

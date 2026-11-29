@@ -106,7 +106,8 @@ impl Widget for HelpWidget {
             .title_alignment(Alignment::Center)
             .style(Style::default().bg(Color::Reset))
             .borders(Borders::ALL)
-            .border_type(BorderType::Rounded);
+            .border_type(BorderType::Rounded)
+            .border_style(crate::fx::shimmer_border_style());
 
         block.render(area, buf);
 
@@ -278,6 +279,10 @@ fn command_rows() -> Vec<HelpRow> {
         HelpRow::Entry(":unignore", "Stop ignoring a user."),
         HelpRow::Section("Session"),
         HelpRow::Entry(":verify", "Verify this client with your passphrase."),
+        HelpRow::Entry(
+            ":effects",
+            "Toggle the wired effects (glitch, rain, shimmer).",
+        ),
         HelpRow::Entry(
             ":qr",
             "Let another device log in by scanning a QR code.",

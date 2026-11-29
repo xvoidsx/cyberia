@@ -1,5 +1,7 @@
 use crate::markdown;
+use crate::fx::{breathe_color, fx_tick, scramble_text};
 use crate::settings;
+use crate::theme::palette;
 use crate::widgets::message::MessageType::File;
 use chrono::TimeZone;
 use human_bytes::human_bytes;
@@ -719,12 +721,42 @@ impl Message {
         result
     }
 
-    pub fn to_list_items(&self, width: usize, sidecar: &mut Vec<LineType>) -> Vec<ListItem<'_>> {
-        let items: Vec<ratatui::text::Text> = self
+    /// Render this message into list items. `reveal` drives the
+    /// decrypt-resolve effect: while Some(r) with r < 1.0, the content
+    /// lines scramble and settle left to right; at None (or r >= 1.0)
+    /// the true text renders. The scramble is width-preserving and
+    /// display-only — the Message is never touched, so the original
+    /// comes back byte-for-byte when the effect ends.
+    pub fn to_list_items(
+        &self,
+        width: usize,
+        sidecar: &mut Vec<LineType>,
+        reveal: Option<f32>,
+    ) -> Vec<ListItem<'_>> {
+        // the sidecar accumulates across messages in one render, so
+        // remember where this message's entries start: the zip below
+        // must line up with this message's lines, not the whole list
+        let sidecar_start = sidecar.len();
+        let mut items: Vec<ratatui::text::Text> = self
             .to_list_items_internal(self.display(), width, sidecar)
             .into_iter()
             .map(|spans| ratatui::text::Text::from(Line::from(spans)))
             .collect();
+
+        if let Some(reveal) = reveal.filter(|r| *r < 1.0) {
+            // a fresh seed per frame so unrevealed glyphs shimmer
+            let seed = (fx_tick() as u32).wrapping_mul(1000).wrapping_add(17);
+            for (text, kind) in items.iter_mut().zip(sidecar[sidecar_start..].iter()) {
+                if !matches!(kind, LineType::MessageContent) {
+                    continue;
+                }
+                for line in text.lines.iter_mut() {
+                    for span in line.spans.iter_mut() {
+                        span.content = scramble_text(&span.content, reveal, seed).into();
+                    }
+                }
+            }
+        }
 
         sidecar.reverse();
         items.into_iter().rev().map(ListItem::new).collect()
@@ -757,7 +789,15 @@ impl Message {
         // to the author, so a failed send is never silent
         match &self.delivery {
             DeliveryState::Sending => {
-                author.push(Span::styled(" (sending…)", role::dim()))
+                // the transmit pulse: "(sending…)" breathes in cyan
+                // while the send is in flight, then settles when the
+                // real event lands and replaces this entry
+                let style = if crate::settings::effects_enabled() {
+                    Style::default().fg(breathe_color(palette::CYAN, fx_tick()))
+                } else {
+                    role::dim()
+                };
+                author.push(Span::styled(" (sending…)", style))
             }
             DeliveryState::Failed(_) => {
                 author.push(Span::styled(" ✗ not delivered", role::error()))

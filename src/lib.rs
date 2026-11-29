@@ -26,6 +26,10 @@ pub mod media;
 /// nightshadeNeon theme — the xvoidsx design language.
 pub mod theme;
 
+/// Wired effects: glitch, static, rain, shimmer, breathe. Display-only
+/// by construction — they transform the rendered frame, never the data.
+pub mod fx;
+
 /// Kitty graphics protocol (inline terminal images).
 pub mod kitty;
 /// Using external apps to do our bidding
